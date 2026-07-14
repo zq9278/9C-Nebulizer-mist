@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>9C-Nebulizer 雾化控制架构与协议流程说明</title>
+  <style>
+    :root {
+      --bg: #f4f1ea;
+      --panel: #fffdf8;
+      --ink: #1f2a33;
+      --muted: #5d6a72;
+      --accent: #0f6b58;
+      --accent-soft: #dcefe9;
+      --line: #d9d2c7;
+      --warn: #a0421a;
+    }
+    body {
+      margin: 0;
+      font-family: "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+      color: var(--ink);
+      background:
+        radial-gradient(circle at top right, #f8e7cf 0, transparent 24rem),
+        linear-gradient(180deg, #f7f3ec 0%, var(--bg) 100%);
+      line-height: 1.7;
+    }
+    main {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 40px 24px 72px;
+    }
+    h1, h2, h3 {
+      line-height: 1.3;
+      margin: 0 0 12px;
+    }
+    h1 {
+      font-size: 2rem;
+      margin-bottom: 20px;
+    }
+    h2 {
+      font-size: 1.35rem;
+      margin-top: 36px;
+      padding-bottom: 8px;
+      border-bottom: 2px solid var(--line);
+    }
+    h3 {
+      font-size: 1.05rem;
+      margin-top: 24px;
+    }
+    p, li {
+      font-size: 0.98rem;
+      color: var(--ink);
+    }
+    .lead {
+      color: var(--muted);
+      max-width: 900px;
+    }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 20px 22px;
+      box-shadow: 0 12px 30px rgba(31, 42, 51, 0.06);
+      margin-top: 18px;
+    }
+    .pill {
+      display: inline-block;
+      margin-right: 8px;
+      margin-bottom: 8px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-size: 0.85rem;
+      font-weight: 600;
+    }
+    code, pre {
+      font-family: "SFMono-Regular", Menlo, Consolas, monospace;
+    }
+    code {
+      background: #f0ece5;
+      padding: 2px 6px;
+      border-radius: 6px;
+    }
+    pre {
+      background: #1f2a33;
+      color: #f8f7f2;
+      padding: 14px 16px;
+      border-radius: 12px;
+      overflow-x: auto;
+      font-size: 0.92rem;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 12px;
+      background: var(--panel);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    th, td {
+      border: 1px solid var(--line);
+      padding: 10px 12px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      background: #eee7db;
+    }
+    .warn {
+      color: var(--warn);
+      font-weight: 600;
+    }
+    .flow {
+      display: grid;
+      gap: 12px;
+      margin-top: 12px;
+    }
+    .flow div {
+      padding: 14px 16px;
+      background: var(--panel);
+      border-left: 4px solid var(--accent);
+      border-radius: 12px;
+      border: 1px solid var(--line);
+    }
+    ul {
+      padding-left: 20px;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>9C-Nebulizer 雾化控制架构与协议流程说明</h1>
+    <p class="lead">
+      本文档面向当前 <code>9C-Nebulizer-mist</code> 从机固件，用于说明系统控制架构、缺水保护流程、串口协议处理、状态流转以及和主控制板的交互时序。
+      文档基于当前代码实现，重点覆盖 <code>Core/Src/main.c</code>、<code>User/Src/mist_protocol.c</code>、<code>Core/Src/usart.c</code> 的协作关系。
+    </p>
+
+    <section>
+      <span class="pill">主循环</span>
+      <span class="pill">缺水保护</span>
+      <span class="pill">串口协议</span>
+      <span class="pill">状态上报</span>
+    </section>
+
+    <h2>1. 系统模块职责</h2>
+    <div class="panel">
+      <table>
+        <thead>
+          <tr>
+            <th>模块</th>
+            <th>主要文件</th>
+            <th>职责</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>应用控制层</td>
+            <td><code>Core/Src/main.c</code></td>
+            <td>维护设备状态机，执行缺水检测、故障锁存、停机保护、雾化输出开关和主循环调度。</td>
+          </tr>
+          <tr>
+            <td>协议层</td>
+            <td><code>User/Src/mist_protocol.c</code></td>
+            <td>接收串口帧、CRC 校验、解析命令、回包 ACK/NACK/STATUS、异步发送 FAULT。</td>
+          </tr>
+          <tr>
+            <td>串口驱动适配层</td>
+            <td><code>Core/Src/usart.c</code></td>
+            <td>用 USART1 中断接收字节并放入环形缓冲区，供协议层轮询读取和发送。</td>
+          </tr>
+          <tr>
+            <td>雾化输出层</td>
+            <td><code>User/Src/si5351.c</code></td>
+            <td>配置 SI5351 三路输出频率，并通过整组三路同开同关的占空比门控控制输出功率。</td>
+          </tr>
+          <tr>
+            <td>追频初始化层</td>
+            <td><code>User/Src/si5351_track.c</code></td>
+            <td>上电后对三路分别执行 <code>SI5351_TrackInit10k()</code>，利用 ADC 电流采样扫描峰值并设置工作频点。</td>
+          </tr>
+          <tr>
+            <td>液位采集层</td>
+            <td><code>Core/Src/gpio.c</code>、<code>main.c</code></td>
+            <td>读取 <code>PA8/liquidlevel</code> 引脚。当前约定为 <code>PA8 = 高电平</code> 表示低水位。</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>2. 当前设备状态模型</h2>
+    <div class="panel">
+      <p><code>main.c</code> 内部通过 <code>mist_device_state_t</code> 管理设备状态：</p>
+      <ul>
+        <li><code>initialized</code>：硬件和应用状态机是否已经初始化完成。</li>
+        <li><code>desired_level</code>：主控期望的雾化档位，范围 <code>0..3</code>。</li>
+        <li><code>running</code>：当前是否允许输出雾化通道。</li>
+        <li><code>fault_code</code>：当前故障码。低水位为 <code>0x0009</code>。</li>
+      </ul>
+      <p class="warn">注意：ADC DMA 当前只用于三路追频初始化，不参与缺水保护判定；缺水只看 PA8 液位传感器。</p>
+    </div>
+
+    <h2>3. 档位设置与输出控制</h2>
+    <div class="panel">
+      <h3>3.1 档位定义</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>level</th>
+            <th>名称</th>
+            <th>输出行为</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>0</code></td>
+            <td>OFF</td>
+            <td>关闭全部雾化输出。</td>
+          </tr>
+          <tr>
+            <td><code>1</code></td>
+            <td>LOW</td>
+            <td>三路始终作为一组同时参与输出，低档通过较低占空比门控整组三路。</td>
+          </tr>
+          <tr>
+            <td><code>2</code></td>
+            <td>MID</td>
+            <td>三路始终同开同关，中档通过中等占空比门控整组三路。</td>
+          </tr>
+          <tr>
+            <td><code>3</code></td>
+            <td>HIGH</td>
+            <td>三路始终同开同关，高档使用最高占空比；当占空比为 100% 时三路持续导通。</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>3.2 SET_LEVEL 的控制语义</h3>
+      <ul>
+        <li><code>SET_LEVEL(0x41)</code> 只负责修改 <code>desired_level</code>，不等于立即启动雾化。</li>
+        <li>如果主控只发了 <code>SET_LEVEL</code> 而没有发 <code>START</code>，设备会记住目标档位，但仍保持停机。</li>
+        <li>如果 <code>level = 0</code>，固件会把 <code>running</code> 清零，本质上等效于“切到 OFF 并停机”。</li>
+        <li>如果 <code>level = 1/2/3</code>，固件不会切换参与工作的通道数量，而是修改整组三路的软件占空比目标。</li>
+        <li>如果 <code>level</code> 不在 <code>0..3</code> 范围内，协议层返回 <code>NACK(INVALID_LEVEL)</code>。</li>
+      </ul>
+
+      <h3>3.3 追频初始化与档位关系</h3>
+      <ul>
+        <li>上电初始化时，三路都会执行一次 <code>SI5351_TrackInit10k()</code>。</li>
+        <li>追频过程中通过 ADC DMA 采集三路电流反馈，分别找到每一路的峰值频点，再写入对应工作频点。</li>
+        <li>档位控制不再改变哪个通道参与工作，因此三路追频结果都会被保留并用于后续整组输出。</li>
+        <li>缺水保护触发后只会停机，不会用 ADC 再做缺水判断。</li>
+      </ul>
+
+      <h3>3.4 desired_level 与 actual_level 的区别</h3>
+      <ul>
+        <li><code>desired_level</code> 表示主控希望设备运行在哪个档位。</li>
+        <li><code>actual_level</code> 表示当前真实输出档位，由 <code>running</code>、<code>fault_code</code> 和占空比控制状态共同决定。</li>
+        <li>当设备停机、缺水或处于其他故障态时，即使 <code>desired_level</code> 仍然是 <code>1/2/3</code>，<code>GET_STATUS</code> 返回的 <code>actual_level</code> 仍会是 <code>0</code>。</li>
+        <li>这样主控就能区分“目标仍然是中档”与“当前因为保护已经没有实际输出”这两种状态。</li>
+      </ul>
+
+      <h3>3.5 START / STOP 与档位的关系</h3>
+      <ul>
+        <li><code>START</code> 的前提是：设备已初始化、当前无故障、<code>PA8</code> 不是低水位、且 <code>desired_level != OFF</code>。</li>
+        <li>满足条件后，<code>running</code> 会置为 <code>1</code>，随后 <code>App_ApplyOutputs()</code> 按档位对应的占空比启动整组三路门控。</li>
+        <li><code>STOP</code> 只做一件事：把 <code>running</code> 清零并关闭全部输出。它不修改 <code>desired_level</code>，因此主控之后可以直接再次发送 <code>START</code> 恢复上一次档位。</li>
+        <li><code>STOP</code> 是幂等的，重复发送不会报错。</li>
+      </ul>
+
+      <h3>3.6 档位切换时的本机动作</h3>
+      <ul>
+        <li><code>App_ApplyOutputs()</code> 每次都会先执行 <code>SI5351_DisableAll()</code>，然后重置整组三路的软件 PWM 窗口。</li>
+        <li>低/中/高档的差异体现在占空比，不体现在通道数量。</li>
+        <li>如果切档时设备正处于缺水故障，函数会直接返回，不会重新打开任何通道。</li>
+      </ul>
+
+      <h3>3.7 当前默认占空比策略</h3>
+      <ul>
+        <li>LOW：<code>35%</code></li>
+        <li>MID：<code>65%</code></li>
+        <li>HIGH：<code>100%</code></li>
+        <li>这些值当前定义在 <code>main.c</code> 宏里，后续仍可根据联调结果调整。</li>
+        <li>主控板通过现有串口 <code>SET_LEVEL</code> 命令下发档位，固件在本地映射成占空比。</li>
+      </ul>
+
+      <h3>3.8 主控联调时建议关注的档位状态</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>场景</th>
+            <th>desired_level</th>
+            <th>running</th>
+            <th>actual_level</th>
+            <th>说明</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>刚设置中档，未 START</td>
+            <td><code>2</code></td>
+            <td><code>0</code></td>
+            <td><code>0</code></td>
+            <td>目标档位已保存，但尚未输出。</td>
+          </tr>
+          <tr>
+            <td>中档运行中</td>
+            <td><code>2</code></td>
+            <td><code>1</code></td>
+            <td><code>2</code></td>
+            <td>三路同时参与输出，但整组按中档占空比门控。</td>
+          </tr>
+          <tr>
+            <td>运行中发生缺水</td>
+            <td><code>2</code></td>
+            <td><code>0</code></td>
+            <td><code>0</code></td>
+            <td>目标仍保留中档，但实际已被保护停机。</td>
+          </tr>
+          <tr>
+            <td>收到 STOP</td>
+            <td><code>2</code></td>
+            <td><code>0</code></td>
+            <td><code>0</code></td>
+            <td>保持记忆档位，等待后续 START。</td>
+          </tr>
+          <tr>
+            <td>切到 OFF</td>
+            <td><code>0</code></td>
+            <td><code>0</code></td>
+            <td><code>0</code></td>
+            <td>等效完全停机。</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>4. 缺水检测与保护流程</h2>
+    <div class="panel">
+      <h3>4.1 采样规则</h3>
+      <ul>
+        <li><code>App_IsWaterLevelLowRaw()</code> 直接读取 <code>PA8</code>。</li>
+        <li>当 <code>HAL_GPIO_ReadPin(...)</code> 返回低电平时，判定为原始低水位。</li>
+        <li>为避免抖动误判，<code>App_ServiceProtection()</code> 每 <code>20 ms</code> 执行一次去抖处理。</li>
+        <li>连续 <code>3</code> 次检测到低水位后，锁存故障 <code>MIST_FAULT_LOW_WATER</code>。</li>
+      </ul>
+
+      <h3>4.2 保护动作</h3>
+      <ul>
+        <li>一旦 <code>App_SetFault(MIST_FAULT_LOW_WATER)</code> 成立，立即执行本机停机。</li>
+        <li>停机动作包括：<code>running = 0</code>、<code>SI5351_DisableAll()</code>。</li>
+        <li>同时显式请求协议层发送异步 <code>FAULT</code> 帧，通知主控板。</li>
+      </ul>
+
+      <h3>4.3 水位恢复</h3>
+      <ul>
+        <li>连续 <code>3</code> 次采样恢复正常后，清除 <code>LOW_WATER</code> 锁存。</li>
+        <li>清除故障后不会自动恢复雾化输出。</li>
+        <li>主控必须重新下发 <code>START</code> 才会再次运行，避免设备在加水瞬间自行重启。</li>
+      </ul>
+    </div>
+
+    <h2>5. 主循环任务调度</h2>
+    <div class="panel">
+      <p>当前主循环顺序已经调整为先保护、后协议、再指示灯：</p>
+      <pre>while (1) {
+    App_ServiceProtection();
+    MistProtocol_Process();
+    App_ServiceStatusLed();
+}</pre>
+      <p>这样调整的原因：</p>
+      <ul>
+        <li>先更新 <code>fault_code</code> 和 <code>running</code>，保证本轮收到的 <code>GET_STATUS</code> 会回最新状态。</li>
+        <li>如果本轮检测到缺水，协议层随后就能发送异步 <code>FAULT</code>，而不是等下一拍才发。</li>
+        <li>避免原先“先回旧状态，再本地停机”的时序错位。</li>
+      </ul>
+    </div>
+
+    <h2>6. 缺水上报机制</h2>
+    <div class="panel">
+      <h3>6.1 同步状态上报</h3>
+      <p>主控发送 <code>GET_STATUS(0x44)</code> 时，从机返回：</p>
+      <pre>type = STATUS(0x34)
+payload = [0x44, seq, running, actual_level, fault_code_low8]</pre>
+      <ul>
+        <li>缺水时 <code>running = 0</code></li>
+        <li><code>actual_level = 0</code>，因为故障下已停机</li>
+        <li><code>fault_code_low8 = 0x09</code></li>
+      </ul>
+
+      <h3>6.2 异步故障上报</h3>
+      <p>当低水位故障刚成立时，协议层会主动发送：</p>
+      <pre>type = FAULT(0x35)
+payload = [0x44, 0x00, 0x09, 0x00]</pre>
+      <ul>
+        <li><code>cmd_id = 0x44</code>，兼容当前协议文档建议。</li>
+        <li><code>seq = 0x00</code>，表示异步主动上报。</li>
+        <li><code>fault_code = 0x0009</code>，小端发送为 <code>09 00</code>。</li>
+      </ul>
+    </div>
+
+    <h2>7. 原问题与修复点</h2>
+    <div class="panel">
+      <h3>7.1 原有风险</h3>
+      <div class="flow">
+        <div>风险 1：主循环先跑 <code>MistProtocol_Process()</code>，再跑 <code>App_ServiceProtection()</code>。如果刚好在本轮检测到缺水前收到了 <code>GET_STATUS</code>，就会先回复旧状态。</div>
+        <div>风险 2：故障上报只依赖协议层轮询末尾比较 <code>fault_code</code> 是否变化，应用层没有在故障成立时显式触发异步上报请求。</div>
+        <div>风险 3：如果主控侧更依赖 <code>GET_STATUS</code> 而不是解析异步 <code>FAULT</code>，就更容易表现为“本机停机了，但主控没及时看到缺水”。</div>
+      </div>
+
+      <h3>7.2 本次修复</h3>
+      <ul>
+        <li>将主循环顺序改为 <code>App_ServiceProtection() -&gt; MistProtocol_Process()</code>。</li>
+        <li>新增 <code>MistProtocol_RequestAsyncFaultReport()</code>，在故障成立时显式请求异步故障上报。</li>
+        <li>协议层增加 <code>g_mist_fault_report_pending</code>，保证故障变化能够触发发送，不再只依赖被动比较。</li>
+        <li>初始化后让保护任务首轮立即执行，缩短上电到首次液位采样的等待时间。</li>
+      </ul>
+    </div>
+
+    <h2>8. 关键函数说明</h2>
+    <div class="panel">
+      <table>
+        <thead>
+          <tr>
+            <th>函数</th>
+            <th>位置</th>
+            <th>说明</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>App_IsWaterLevelLowRaw()</code></td>
+            <td><code>main.c</code></td>
+            <td>读取 PA8 原始液位输入。低电平返回 1。</td>
+          </tr>
+          <tr>
+            <td><code>App_ServiceProtection()</code></td>
+            <td><code>main.c</code></td>
+            <td>按周期做液位去抖、缺水锁存、恢复检测和故障清除。</td>
+          </tr>
+          <tr>
+            <td><code>App_SetFault()</code></td>
+            <td><code>main.c</code></td>
+            <td>统一管理故障码写入、本机停机以及异步故障上报请求。</td>
+          </tr>
+          <tr>
+            <td><code>App_ApplyOutputs()</code></td>
+            <td><code>main.c</code></td>
+            <td>根据 <code>running + desired_level + fault_code</code> 计算是否开启 1/2/3 路雾化。</td>
+          </tr>
+          <tr>
+            <td><code>MistProtocol_Process()</code></td>
+            <td><code>mist_protocol.c</code></td>
+            <td>读串口缓冲、解析协议命令、生成响应，并在故障变化时发送异步 FAULT。</td>
+          </tr>
+          <tr>
+            <td><code>UART_AppStartReception()</code></td>
+            <td><code>usart.c</code></td>
+            <td>启动 USART1 单字节中断接收。</td>
+          </tr>
+          <tr>
+            <td><code>HAL_UART_RxCpltCallback()</code></td>
+            <td><code>usart.c</code></td>
+            <td>将接收到的字节写入环形缓冲区，供协议层在主循环中消费。</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>9. 通信协议字段与命令</h2>
+    <div class="panel">
+      <h3>9.1 外层帧格式</h3>
+      <pre>AA 55 | frame_id uint16 LE | type uint8 | len uint16 LE | payload | crc16_modbus uint16 LE | 0D 0A</pre>
+
+      <h3>9.2 雾化命令</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>命令</th>
+            <th>值</th>
+            <th>用途</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>PING</code></td><td><code>0x40</code></td><td>在线探测，必须快速应答。</td></tr>
+          <tr><td><code>SET_LEVEL</code></td><td><code>0x41</code></td><td>设置档位，不自动启动。</td></tr>
+          <tr><td><code>START</code></td><td><code>0x42</code></td><td>启动雾化，低水位或故障时拒绝。</td></tr>
+          <tr><td><code>STOP</code></td><td><code>0x43</code></td><td>停止雾化，必须幂等。</td></tr>
+          <tr><td><code>GET_STATUS</code></td><td><code>0x44</code></td><td>查询运行状态和故障码。</td></tr>
+        </tbody>
+      </table>
+
+      <h3>9.3 故障码</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>故障码</th>
+            <th>含义</th>
+            <th>当前用途</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>0x0000</code></td><td>NONE</td><td>无故障</td></tr>
+          <tr><td><code>0x0008</code></td><td>MCU_INTERNAL</td><td>保留给内部初始化或系统异常</td></tr>
+          <tr><td><code>0x0009</code></td><td>LOW_WATER</td><td>PA8 液位传感器检测到缺水</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>10. 典型时序</h2>
+    <div class="panel">
+      <h3>10.1 正常启动</h3>
+      <pre>主控 -> SET_LEVEL(level=2)
+从机 -> ACK
+主控 -> START
+从机 -> ACK
+主控 -> GET_STATUS
+从机 -> STATUS(running=1, actual_level=2, fault=0)</pre>
+
+      <h3>10.2 运行中发生缺水</h3>
+      <pre>PA8 拉低
+从机 -> App_ServiceProtection() 连续 3 次采样确认缺水
+从机 -> App_SetFault(0x0009)
+从机 -> 立即关断 SI5351 输出，running=0
+从机 -> 异步发送 FAULT(0x0009)
+主控 -> GET_STATUS
+从机 -> STATUS(running=0, actual_level=0, fault=0x09)</pre>
+
+      <h3>10.3 加水后恢复</h3>
+      <pre>PA8 恢复高电平
+从机 -> 清除 LOW_WATER fault
+从机 -> 保持停机，不自动恢复输出
+主控 -> GET_STATUS
+从机 -> STATUS(running=0, actual_level=0, fault=0x00)
+主控 -> START
+从机 -> ACK，并重新开始按 desired_level 输出</pre>
+    </div>
+
+    <h2>11. 联调建议</h2>
+    <div class="panel">
+      <ul>
+        <li>主控侧应同时处理 <code>GET_STATUS</code> 返回的 <code>fault_code_low8</code> 和异步 <code>FAULT</code> 帧。</li>
+        <li>联调时建议记录 <code>PA8</code> 电平变化时间、收到 <code>FAULT</code> 的时间、下一次 <code>GET_STATUS</code> 的返回内容，方便核对时序。</li>
+        <li>若主控仍然看不到缺水，优先抓串口原始帧，确认是否收到 <code>type = 0x35</code> 的异步帧。</li>
+      </ul>
+    </div>
+  </main>
+</body>
+</html>

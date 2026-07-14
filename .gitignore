@@ -1,0 +1,45 @@
+# macOS
+.DS_Store
+
+# IDE
+.idea/
+.vscode/
+
+# CMake / Ninja / CLion build trees
+/build/
+/build-*/
+/cmake-build-*/
+**/CMakeFiles/
+**/CMakeCache.txt
+**/cmake_install.cmake
+**/build.ninja
+**/.ninja_deps
+**/.ninja_log
+**/Testing/
+**/.cmake/
+**/compile_commands.json
+
+# Compiler / linker outputs
+*.o
+*.obj
+*.d
+*.su
+*.a
+*.lib
+*.elf
+*.axf
+*.bin
+*.hex
+*.map
+*.lst
+*.dep
+
+# STM32 / Keil generated outputs
+MDK-ARM/**/Listings/
+MDK-ARM/**/Objects/
+*.uvguix.*
+*.bak
+*.tmp
+
+# Logs
+*.log
