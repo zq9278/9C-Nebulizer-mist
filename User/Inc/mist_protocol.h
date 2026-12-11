@@ -53,12 +53,12 @@ extern "C" {
 #define MIST_FAULT_LOW_WATER          0x0009u
 
 typedef struct {
-    uint8_t (*set_level)(uint8_t level);
-    uint8_t (*start)(void);
-    uint8_t (*stop)(void);
-    uint8_t (*get_running)(void);
-    uint8_t (*get_actual_level)(void);
-    uint16_t (*get_fault_code)(void);
+  uint8_t (*set_level)(uint8_t level);
+  uint8_t (*start)(void);
+  uint8_t (*stop)(void);
+  uint8_t (*get_running)(void);
+  uint8_t (*get_actual_level)(void);
+  uint16_t (*get_fault_code)(void);
 } mist_protocol_ops_t;
 
 void MistProtocol_Init(const mist_protocol_ops_t *ops);
@@ -66,9 +66,11 @@ void MistProtocol_Process(void);
 void MistProtocol_Reset(void);
 void MistProtocol_RequestAsyncFaultReport(void);
 void MistProtocol_SendLinkProbe(void);
+bool MistProtocol_HasHostActivity(void);
+uint32_t MistProtocol_GetLastRxTick(void);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif
+#endif /* __MIST_PROTOCOL_H__ */

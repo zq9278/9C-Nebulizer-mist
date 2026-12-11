@@ -22,17 +22,17 @@
 
 /* USER CODE BEGIN 0 */
 #define UART_APP_RX_BUFFER_SIZE 256u
+#define UART_APP_RX_BUFFER_MASK (UART_APP_RX_BUFFER_SIZE - 1u)
 
 static volatile uint16_t g_uart_rx_head;
 static volatile uint16_t g_uart_rx_tail;
 static volatile uint32_t g_uart_rx_overflow_count;
 static volatile uint32_t g_uart_rx_error_count;
-static uint8_t g_uart_rx_byte;
 static uint8_t g_uart_rx_buffer[UART_APP_RX_BUFFER_SIZE];
 
 static void UART_AppPushByte(uint8_t byte)
 {
-  uint16_t next_head = (uint16_t)((g_uart_rx_head + 1u) % UART_APP_RX_BUFFER_SIZE);
+  uint16_t next_head = (uint16_t)((g_uart_rx_head + 1u) & UART_APP_RX_BUFFER_MASK);
 
   if (next_head == g_uart_rx_tail)
   {
@@ -101,7 +101,7 @@ void HAL_UART_MspInit(UART_HandleTypeDef* uartHandle)
   if(uartHandle->Instance==USART1)
   {
   /* USER CODE BEGIN USART1_MspInit 0 */
-    HAL_NVIC_SetPriority(USART1_IRQn, 1, 0);
+    HAL_NVIC_SetPriority(USART1_IRQn, 0, 0);
     HAL_NVIC_EnableIRQ(USART1_IRQn);
 
   /* USER CODE END USART1_MspInit 0 */
@@ -125,8 +125,8 @@ void HAL_UART_MspInit(UART_HandleTypeDef* uartHandle)
     */
     GPIO_InitStruct.Pin = GPIO_PIN_7|GPIO_PIN_6;
     GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
-    GPIO_InitStruct.Pull = GPIO_NOPULL;
-    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    GPIO_InitStruct.Pull = GPIO_PULLUP;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
     GPIO_InitStruct.Alternate = GPIO_AF0_USART1;
     HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
@@ -169,18 +169,36 @@ void UART_AppStartReception(void)
   g_uart_rx_overflow_count = 0u;
   g_uart_rx_error_count = 0u;
 
-  if (HAL_UART_Receive_IT(&huart1, &g_uart_rx_byte, 1u) != HAL_OK)
-  {
-    g_uart_rx_error_count++;
-  }
+  UART_AppRestartReception();
 }
 
 void UART_AppRestartReception(void)
 {
-  (void)HAL_UART_AbortReceive_IT(&huart1);
-  if (HAL_UART_Receive_IT(&huart1, &g_uart_rx_byte, 1u) != HAL_OK)
+  /* Clear any sticky error flags, flush stale RDR data, and enable continuous RXNE ISR. */
+  USART1->ICR = USART_ICR_ORECF | USART_ICR_FECF | USART_ICR_NECF | USART_ICR_PECF;
+  while ((USART1->ISR & USART_ISR_RXNE_RXFNE) != 0u)
   {
+    (void)USART1->RDR;
+  }
+  SET_BIT(USART1->CR1, USART_CR1_RXNEIE_RXFNEIE);
+  SET_BIT(USART1->CR3, USART_CR3_EIE);
+}
+
+void UART_AppIrqHandler(void)
+{
+  uint32_t isr = USART1->ISR;
+  uint32_t err = isr & (USART_ISR_ORE | USART_ISR_FE | USART_ISR_NE | USART_ISR_PE);
+
+  if (err != 0u)
+  {
+    USART1->ICR = USART_ICR_ORECF | USART_ICR_FECF | USART_ICR_NECF | USART_ICR_PECF;
     g_uart_rx_error_count++;
+  }
+
+  while ((USART1->ISR & USART_ISR_RXNE_RXFNE) != 0u)
+  {
+    uint8_t byte = (uint8_t)(USART1->RDR & 0xFFu);
+    UART_AppPushByte(byte);
   }
 }
 
@@ -192,7 +210,7 @@ bool UART_AppReadByte(uint8_t *byte)
   }
 
   *byte = g_uart_rx_buffer[g_uart_rx_tail];
-  g_uart_rx_tail = (uint16_t)((g_uart_rx_tail + 1u) % UART_APP_RX_BUFFER_SIZE);
+  g_uart_rx_tail = (uint16_t)((g_uart_rx_tail + 1u) & UART_APP_RX_BUFFER_MASK);
   return true;
 }
 
@@ -222,27 +240,6 @@ int __io_putchar(int ch)
 
   (void)UART_AppTransmit(&byte, 1u, 10u);
   return ch;
-}
-
-void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
-{
-  if (huart->Instance == USART1)
-  {
-    UART_AppPushByte(g_uart_rx_byte);
-    if (HAL_UART_Receive_IT(&huart1, &g_uart_rx_byte, 1u) != HAL_OK)
-    {
-      g_uart_rx_error_count++;
-    }
-  }
-}
-
-void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
-{
-  if (huart->Instance == USART1)
-  {
-    g_uart_rx_error_count++;
-    UART_AppRestartReception();
-  }
 }
 
 /* USER CODE END 1 */

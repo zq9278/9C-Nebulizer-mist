@@ -32,7 +32,6 @@ set(MX_Application_Src
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/sysmem.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/syscalls.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../User/Src/si5351.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../User/Src/si5351_track.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../User/Src/mist_protocol.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../User/Src/mist_app.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../startup_stm32g030xx.s
@@ -78,10 +77,6 @@ set(MX_LINK_LIBS
     
 )
 
-set_source_files_properties(
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../User/Src/si5351_track.c
-    PROPERTIES COMPILE_OPTIONS "-Wno-unused-function"
-)
 # Interface library for includes and symbols
 add_library(stm32cubemx INTERFACE)
 target_include_directories(stm32cubemx INTERFACE ${MX_Include_Dirs})

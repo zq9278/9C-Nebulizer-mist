@@ -95,6 +95,7 @@ int main(void)
   MX_ADC1_Init();
   /* USER CODE BEGIN 2 */
   MistApp_Init();
+  Mist_WatchdogInit(2000u);
 
   /* USER CODE END 2 */
 
@@ -102,6 +103,7 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+    Mist_WatchdogFeed();
     MistApp_RunTasks();
 
     /* USER CODE END WHILE */
@@ -119,6 +121,9 @@ void SystemClock_Config(void)
 {
   RCC_OscInitTypeDef RCC_OscInitStruct = {0};
   RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+
+  /* Restore reset clock state so debugger core-restart works reliably when PLL is active. */
+  (void)HAL_RCC_DeInit();
 
   /** Configure the main internal regulator output voltage
   */
@@ -157,7 +162,42 @@ void SystemClock_Config(void)
 }
 
 /* USER CODE BEGIN 4 */
+void Mist_WatchdogInit(uint32_t timeout_ms)
+{
+  /* Freeze IWDG during SWD debug halt so breakpoints do not trigger spurious resets. */
+  __HAL_RCC_DBGMCU_CLK_ENABLE();
+  __HAL_DBGMCU_FREEZE_IWDG();
 
+  if (timeout_ms < 100u)
+  {
+    timeout_ms = 100u;
+  }
+  else if (timeout_ms > 4095u)
+  {
+    timeout_ms = 4095u;
+  }
+
+  /* LSI (~32 kHz) / 32 -> ~1 kHz (1 ms per tick). Enabling IWDG forces LSI on in hardware. */
+  IWDG->KR = 0x0000CCCCu;
+  IWDG->KR = 0x00005555u;
+  IWDG->PR = IWDG_PR_PR_1 | IWDG_PR_PR_0; /* /32 */
+  IWDG->RLR = timeout_ms - 1u;
+
+  uint32_t start = HAL_GetTick();
+  while ((IWDG->SR & (IWDG_SR_PVU | IWDG_SR_RVU)) != 0u)
+  {
+    if ((uint32_t)(HAL_GetTick() - start) >= 50u)
+    {
+      break;
+    }
+  }
+  IWDG->KR = 0x0000AAAAu;
+}
+
+void Mist_WatchdogFeed(void)
+{
+  IWDG->KR = 0x0000AAAAu;
+}
 /* USER CODE END 4 */
 
 /**

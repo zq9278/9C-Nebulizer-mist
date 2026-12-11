@@ -45,6 +45,7 @@ void MX_USART1_UART_Init(void);
 /* USER CODE BEGIN Prototypes */
 void UART_AppStartReception(void);
 void UART_AppRestartReception(void);
+void UART_AppIrqHandler(void);
 bool UART_AppReadByte(uint8_t *byte);
 HAL_StatusTypeDef UART_AppTransmit(const uint8_t *data, uint16_t len, uint32_t timeout);
 uint32_t UART_AppGetRxOverflowCount(void);

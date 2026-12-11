@@ -1,229 +1,363 @@
 #include "si5351.h"
-/* Si5351 7-bit 地址 */
-#define SI5351_ADDR7           0x60
 
-/* 选择你工程中实际用的 I2C 句柄名（CubeMX 生成的） */
-#ifndef SI5351_I2C_HANDLE
-#define SI5351_I2C_HANDLE      hi2c2        // <— 如果你用的是 I2C1，这里改成 hi2c1
+#ifndef MIST_HOST_TEST
+#include "i2c.h"
 #endif
 
-/* 由 main.c 实际提供；这里只声明，便于本文件直接使用 */
-extern I2C_HandleTypeDef SI5351_I2C_HANDLE;
+#define SI5351_MAX_DENOM        1048575u
+#define SI5351_MIN_FREQ_HZ      1000000u
+#define SI5351_MAX_FREQ_HZ      112500000u
+#define SI5351_OEN_ALL_OFF      0xFFu
+#define SI5351_OEN_ALL_ON       0xF8u
+#define SI5351_PLLA_RESET_MASK  0x20u
 
-/* 写单个寄存器（硬件 I2C 版） */
-bool Single_WriteI2C(uint8_t Slave_Address, uint8_t REG_Address, uint8_t REG_data)
+static void si5351_pack_synth_p(uint32_t p1,
+                                uint32_t p2,
+                                uint32_t p3,
+                                uint8_t r_div,
+                                uint8_t regs[8])
 {
-    /* 兼容你传 8bit 地址(0xC0) 或 7bit<<1(0xC0) 的写法：HAL 也用“左移一位后的地址” */
-    HAL_StatusTypeDef s = HAL_I2C_Mem_Write(&SI5351_I2C_HANDLE,
-                                            Slave_Address,              // 你原来传 0xC0 就直接用
-                                            REG_Address,
-                                            I2C_MEMADD_SIZE_8BIT,
-                                            &REG_data, 1, HAL_MAX_DELAY);
-    return (s == HAL_OK) ? 1 : 0;
+  regs[0] = (uint8_t)((p3 >> 8) & 0xFFu);
+  regs[1] = (uint8_t)(p3 & 0xFFu);
+  regs[2] = (uint8_t)(((p1 >> 16) & 0x03u) | (r_div & 0x70u));
+  regs[3] = (uint8_t)((p1 >> 8) & 0xFFu);
+  regs[4] = (uint8_t)(p1 & 0xFFu);
+  regs[5] = (uint8_t)((((p3 >> 16) & 0x0Fu) << 4) | ((p2 >> 16) & 0x0Fu));
+  regs[6] = (uint8_t)((p2 >> 8) & 0xFFu);
+  regs[7] = (uint8_t)(p2 & 0xFFu);
 }
 
-/* 读单个寄存器（硬件 I2C 版）
-   返回寄存器的值；若失败，返回 0xFF（你原函数签名是 u8，不好返回布尔错误码）
-*/
-uint8_t Single_ReadI2C(uint8_t Slave_Address, uint8_t REG_Address)
+/*
+ * Compute independent MultiSynth0/1/2 registers against the fixed 900 MHz PLL A
+ * using exact 64-bit integer arithmetic (no soft-float, < 0.01 Hz error at 2-3 MHz).
+ * Channels CLK0/CLK1/CLK2 never disturb PLL A or each other.
+ */
+bool SI5351_PackMultiSynthRegs(uint32_t frequency_hz,
+                               uint8_t regs_out[8],
+                               uint8_t *clk_ctrl_out)
 {
-    uint8_t val = 0xFF;
-    HAL_StatusTypeDef s = HAL_I2C_Mem_Read(&SI5351_I2C_HANDLE,
-                                           Slave_Address,               // 读也只需一次 Mem_Read
-                                           REG_Address,
-                                           I2C_MEMADD_SIZE_8BIT,
-                                           &val, 1, HAL_MAX_DELAY);
-    if (s != HAL_OK) {
-        return 0xFF;  // 失败返回 0xFF（如需区分，可自行改为带错误码的版本）
+  uint32_t a;
+  uint32_t rem;
+  uint32_t b;
+  uint32_t c;
+  uint32_t p1;
+  uint32_t p2;
+  uint32_t p3;
+  uint8_t ctrl;
+
+  if ((regs_out == 0) || (frequency_hz < SI5351_MIN_FREQ_HZ) ||
+      (frequency_hz > SI5351_MAX_FREQ_HZ))
+  {
+    return false;
+  }
+
+  a = (uint32_t)(SI5351_PLL_A_FREQ_HZ / frequency_hz);
+  rem = (uint32_t)(SI5351_PLL_A_FREQ_HZ % frequency_hz);
+  c = SI5351_MAX_DENOM;
+  b = (uint32_t)(((uint64_t)rem * (uint64_t)c + (frequency_hz / 2u)) / frequency_hz);
+
+  if (b >= c)
+  {
+    b = 0u;
+    a++;
+  }
+
+  if ((a < 8u) || (a > 900u))
+  {
+    return false;
+  }
+
+  if (b == 0u)
+  {
+    p1 = (128u * a) - 512u;
+    p2 = 0u;
+    p3 = 1u;
+    /* AN619: MSx_INT may only be set for even integer dividers. */
+    ctrl = (uint8_t)(SI_CLK_DRIVE_8MA | SI_CLK_SRC_PLL_A |
+                     (((a & 1u) == 0u) ? SI_CLK_MS_INT : 0u));
+  }
+  else
+  {
+    uint32_t floor_128_bc = (uint32_t)(((uint64_t)128u * (uint64_t)b) / (uint64_t)c);
+    p1 = (128u * a) + floor_128_bc - 512u;
+    p2 = (128u * b) - (c * floor_128_bc);
+    p3 = c;
+    ctrl = (uint8_t)(SI_CLK_DRIVE_8MA | SI_CLK_SRC_PLL_A);
+  }
+
+  si5351_pack_synth_p(p1, p2, p3, SI_R_DIV_1, regs_out);
+  if (clk_ctrl_out != 0)
+  {
+    *clk_ctrl_out = ctrl;
+  }
+  return true;
+}
+
+#ifndef MIST_HOST_TEST
+
+#ifndef SI5351_I2C_HANDLE
+#define SI5351_I2C_HANDLE hi2c2
+#endif
+
+static bool g_si5351_pll_ready;
+static uint8_t g_si5351_oen_mask = SI5351_OEN_ALL_OFF;
+static uint8_t g_si5351_active_ctrl[3] = {
+  SI_CLK_DRIVE_8MA | SI_CLK_SRC_PLL_A,
+  SI_CLK_DRIVE_8MA | SI_CLK_SRC_PLL_A,
+  SI_CLK_DRIVE_8MA | SI_CLK_SRC_PLL_A,
+};
+static uint8_t g_si5351_hw_ctrl[3] = {
+  SI_CLK_PDN,
+  SI_CLK_PDN,
+  SI_CLK_PDN,
+};
+static uint32_t g_si5351_i2c_error_count;
+
+static void si5351_recover_i2c(void)
+{
+  (void)HAL_I2C_DeInit(&SI5351_I2C_HANDLE);
+  MX_I2C2_Init();
+}
+
+static bool si5351_write_burst(uint8_t start_reg, const uint8_t *data, uint16_t len)
+{
+  HAL_StatusTypeDef status;
+
+  status = HAL_I2C_Mem_Write(&SI5351_I2C_HANDLE,
+                             (uint16_t)(SI5351_ADDR7 << 1),
+                             start_reg,
+                             I2C_MEMADD_SIZE_8BIT,
+                             (uint8_t *)data,
+                             len,
+                             SI5351_I2C_TIMEOUT_MS);
+  if (status == HAL_OK)
+  {
+    return true;
+  }
+
+  g_si5351_i2c_error_count++;
+  si5351_recover_i2c();
+
+  status = HAL_I2C_Mem_Write(&SI5351_I2C_HANDLE,
+                             (uint16_t)(SI5351_ADDR7 << 1),
+                             start_reg,
+                             I2C_MEMADD_SIZE_8BIT,
+                             (uint8_t *)data,
+                             len,
+                             SI5351_I2C_TIMEOUT_MS);
+  if (status != HAL_OK)
+  {
+    g_si5351_i2c_error_count++;
+    return false;
+  }
+
+  return true;
+}
+
+static bool si5351_write_reg(uint8_t reg, uint8_t val)
+{
+  return si5351_write_burst(reg, &val, 1u);
+}
+
+static bool si5351_setup_pll_a_900mhz(void)
+{
+  uint8_t regs[8];
+  const uint32_t p1 = (128u * SI5351_PLL_A_MULT) - 512u;
+
+  /* Integer feedback divider (a = 36, b = 0, c = 1) -> exact 900.000000 MHz VCO. */
+  si5351_pack_synth_p(p1, 0u, 1u, 0u, regs);
+  if (!si5351_write_burst(SI_SYNTH_PLL_A, regs, sizeof(regs)))
+  {
+    return false;
+  }
+
+  /* Reset PLL A once after programming VCO divider. */
+  return si5351_write_reg(SI_PLL_RESET, SI5351_PLLA_RESET_MASK);
+}
+
+bool SI5351_Init(void)
+{
+  g_si5351_pll_ready = false;
+
+  if (!SI5351_ForceDisableAll())
+  {
+    return false;
+  }
+
+  if (!si5351_setup_pll_a_900mhz())
+  {
+    return false;
+  }
+
+  g_si5351_pll_ready = true;
+  return true;
+}
+
+bool SI5351_SetFrequency(uint32_t frequency_hz, uint8_t ch)
+{
+  static const uint8_t ms_bases[3] = { SI_SYNTH_MS_0, SI_SYNTH_MS_1, SI_SYNTH_MS_2 };
+  uint8_t regs[8];
+  uint8_t target_ctrl;
+
+  if (ch > 2u)
+  {
+    return false;
+  }
+
+  if (!g_si5351_pll_ready && !SI5351_Init())
+  {
+    return false;
+  }
+
+  if (!SI5351_PackMultiSynthRegs(frequency_hz, regs, &target_ctrl))
+  {
+    return false;
+  }
+
+  if (!si5351_write_burst(ms_bases[ch], regs, sizeof(regs)))
+  {
+    return false;
+  }
+
+  g_si5351_active_ctrl[ch] = target_ctrl;
+
+  /* Only update CLKx_CONTROL if the channel is currently powered up and mode bits changed. */
+  if (((g_si5351_hw_ctrl[ch] & SI_CLK_PDN) == 0u) && (g_si5351_hw_ctrl[ch] != target_ctrl))
+  {
+    if (!si5351_write_reg((uint8_t)(SI_CLK0_CONTROL + ch), target_ctrl))
+    {
+      return false;
     }
-    return val;
+    g_si5351_hw_ctrl[ch] = target_ctrl;
+  }
+
+  return true;
 }
 
-/* 写寄存器（固定用 Si5351 地址），与你原型保持一致 */
-uint8_t i2cSendRegister(uint8_t reg, uint8_t data)
+void si5351aSetFrequency(uint32_t frequency, uint8_t ch)
 {
-    /* 这里直接使用 7-bit 地址左移后的格式（0x60<<1 = 0xC0） */
-    HAL_StatusTypeDef s = HAL_I2C_Mem_Write(&SI5351_I2C_HANDLE,
-                                            (SI5351_ADDR7 << 1),
-                                            reg,
-                                            I2C_MEMADD_SIZE_8BIT,
-                                            &data, 1, HAL_MAX_DELAY);
-    return (s == HAL_OK) ? 0 : 1;
+  (void)SI5351_SetFrequency(frequency, ch);
 }
 
-
-
-void setupPLL(uint8_t pll, uint8_t mult, uint32_t num, uint32_t denom)
+bool SI5351_PowerUpAll(void)
 {
-  uint32_t P1;					// PLL config register P1
-  uint32_t P2;					// PLL config register P2
-  uint32_t P3;					// PLL config register P3
+  if ((g_si5351_hw_ctrl[0] == g_si5351_active_ctrl[0]) &&
+      (g_si5351_hw_ctrl[1] == g_si5351_active_ctrl[1]) &&
+      (g_si5351_hw_ctrl[2] == g_si5351_active_ctrl[2]))
+  {
+    return true;
+  }
 
-  P1 = (uint32_t)(128 * ((float)num / (float)denom));
-  P1 = (uint32_t)(128 * (uint32_t)(mult) + P1 - 512);
-  P2 = (uint32_t)(128 * ((float)num / (float)denom));
-  P2 = (uint32_t)(128 * num - denom * P2);
-  P3 = denom;
+  if (!si5351_write_burst(SI_CLK0_CONTROL, g_si5351_active_ctrl, 3u))
+  {
+    return false;
+  }
 
-  i2cSendRegister(pll + 0, (P3 & 0x0000FF00) >> 8);
-  i2cSendRegister(pll + 1, (P3 & 0x000000FF));
-  i2cSendRegister(pll + 2, (P1 & 0x00030000) >> 16);
-  i2cSendRegister(pll + 3, (P1 & 0x0000FF00) >> 8);
-  i2cSendRegister(pll + 4, (P1 & 0x000000FF));
-  i2cSendRegister(pll + 5, ((P3 & 0x000F0000) >> 12) | ((P2 & 0x000F0000) >> 16));
-  i2cSendRegister(pll + 6, (P2 & 0x0000FF00) >> 8);
-  i2cSendRegister(pll + 7, (P2 & 0x000000FF));
+  g_si5351_hw_ctrl[0] = g_si5351_active_ctrl[0];
+  g_si5351_hw_ctrl[1] = g_si5351_active_ctrl[1];
+  g_si5351_hw_ctrl[2] = g_si5351_active_ctrl[2];
+  return true;
 }
 
-
-void setupMultisynth(uint8_t synth,uint32_t divider,uint8_t rDiv)
+bool SI5351_EnableChannel(uint8_t ch)
 {
-  uint32_t P1;					// Synth config register P1
-  uint32_t P2;					// Synth config register P2
-  uint32_t P3;					// Synth config register P3
+  uint8_t next_mask;
 
-  P1 = 128 * divider - 512;
-  P2 = 0;							// P2 = 0, P3 = 1 forces an integer value for the divider
-  P3 = 1;
+  if (ch > 2u)
+  {
+    return false;
+  }
 
-  i2cSendRegister(synth + 0,   (P3 & 0x0000FF00) >> 8);
-  i2cSendRegister(synth + 1,   (P3 & 0x000000FF));
-  i2cSendRegister(synth + 2,   ((P1 & 0x00030000) >> 16) | rDiv);
-  i2cSendRegister(synth + 3,   (P1 & 0x0000FF00) >> 8);
-  i2cSendRegister(synth + 4,   (P1 & 0x000000FF));
-  i2cSendRegister(synth + 5,   ((P3 & 0x000F0000) >> 12) | ((P2 & 0x000F0000) >> 16));
-  i2cSendRegister(synth + 6,   (P2 & 0x0000FF00) >> 8);
-  i2cSendRegister(synth + 7,   (P2 & 0x000000FF));
+  if (g_si5351_hw_ctrl[ch] != g_si5351_active_ctrl[ch])
+  {
+    if (!si5351_write_reg((uint8_t)(SI_CLK0_CONTROL + ch), g_si5351_active_ctrl[ch]))
+    {
+      return false;
+    }
+    g_si5351_hw_ctrl[ch] = g_si5351_active_ctrl[ch];
+  }
+
+  next_mask = (uint8_t)(g_si5351_oen_mask & ~(1u << ch));
+  if (!si5351_write_reg(SI_OUTPUT_ENABLE, next_mask))
+  {
+    return false;
+  }
+
+  g_si5351_oen_mask = next_mask;
+  return true;
 }
 
-
-void si5351aSetFrequency(uint32_t frequency , u8 Chanal )
+bool SI5351_DisableChannel(uint8_t ch)
 {
-  uint32_t freq_temp;
-  uint32_t pllFreq;
-  uint32_t xtalFreq = XTAL_FREQ;// Crystal frequency
-  uint32_t l;
-  float f;
-  uint8_t mult;
-  uint32_t num;
-  uint32_t denom;
-  uint32_t divider;
-	
-  freq_temp = frequency * 1;   //分频系数
-  divider = 900000000 / freq_temp;// Calculate the division ratio. 900,000,000 is the maximum internal 
-                                                                  // PLL frequency: 900MHz
-  if (divider % 2) divider--;		// Ensure an even integer division ratio
+  uint8_t next_mask;
 
-  pllFreq = divider * freq_temp;	// Calculate the pllFrequency: the divider * desired output frequency
-	
-  mult = pllFreq / xtalFreq;		// Determine the multiplier to get to the required pllFrequency  36 0 0
-  l = pllFreq % xtalFreq;			// It has three parts:
-  f = l;							// mult is an integer that must be in the range 15..90
-  f *= 1048575;					// num and denom are the fractional parts, the numerator and denominator
-  f /= xtalFreq;					// each is 20 bits (range 0..1048575)
-  num = f;						// the actual multiplier is  mult + num / denom
-  denom = 1048575;				// For simplicity we set the denominator to the maximum 1048575
-  // Set up PLL A with the calculated multiplication ratio
-  setupPLL(SI_SYNTH_PLL_A, mult, num, denom);
-                                                           // Set up MultiSynth divider 0, with the calculated divider. 
-                                                                  // The final R division stage can divide by a power of two, from 1..128. 
-                                                                  // reprented by constants SI_R_DIV1 to SI_R_DIV128 (see si5351a.h header file)
-                                                                  // If you want to output frequencies below 1MHz, you have to use the 
-                                                                  // final R division stage
-  if( Chanal == 0 ){
-		setupMultisynth(SI_SYNTH_MS_0,divider,SI_R_DIV_1);		//设置分频后，设置频率的系数也需要更改
-                                                                  // Reset the PLL. This causes a glitch in the output. For small changes to 
-                                                                  // the parameters, you don't need to reset the PLL, and there is no glitch
-		i2cSendRegister(SI_PLL_RESET,0xAC);	
-                                                                  // Finally switch on the CLK0 output (0x4F)
-                                                                  // and set the MultiSynth0 input to be PLL A
-		i2cSendRegister(SI_CLK0_CONTROL, 0x4F|SI_CLK_SRC_PLL_A);
-	}
-	else if ( Chanal == 1 ){
-		setupMultisynth(SI_SYNTH_MS_1,divider,SI_R_DIV_1);
-		i2cSendRegister(SI_PLL_RESET,0xAC);	
-		i2cSendRegister(SI_CLK1_CONTROL, 0x4F|SI_CLK_SRC_PLL_A);
-	}
-		else if ( Chanal == 2 ){
-		setupMultisynth(SI_SYNTH_MS_2,divider,SI_R_DIV_1);
-		i2cSendRegister(SI_PLL_RESET,0xAC);	
-		i2cSendRegister(SI_CLK2_CONTROL, 0x4F|SI_CLK_SRC_PLL_A);
-		}
+  if (ch > 2u)
+  {
+    return false;
+  }
+
+  next_mask = (uint8_t)(g_si5351_oen_mask | (1u << ch));
+  if (!si5351_write_reg(SI_OUTPUT_ENABLE, next_mask))
+  {
+    return false;
+  }
+  g_si5351_oen_mask = next_mask;
+
+  if (g_si5351_hw_ctrl[ch] != SI_CLK_PDN)
+  {
+    if (!si5351_write_reg((uint8_t)(SI_CLK0_CONTROL + ch), SI_CLK_PDN))
+    {
+      return false;
+    }
+    g_si5351_hw_ctrl[ch] = SI_CLK_PDN;
+  }
+
+  return true;
 }
 
-void SI5351_SetFreq_Clk0(uint32_t frequency)
+bool SI5351_EnableAll(void)
 {
-	uint32_t freq_temp;
-	uint8_t div_factor, R_diV;
-	uint32_t pllFreq;
-	uint32_t xtalFreq = XTAL_FREQ;// Crystal frequency
-	uint32_t l;
-	float f;
-	uint8_t mult;
-	uint32_t num;
-	uint32_t denom;
-	uint32_t divider;
-
-	if(frequency < 500000)
-	{
-		div_factor = 64;
-		R_diV = SI_R_DIV_64;
-	}else{
-		div_factor = 1;
-		R_diV = SI_R_DIV_1;
-	}
-	
-	freq_temp = frequency * div_factor;  //fout * R
-	divider = 900000000 / freq_temp;// OMD = 900M /（fout * R）
-																  
-	if (divider % 2) divider--;		// VCO = 600M - 900M, 取偶，整数模式
-	pllFreq = divider * freq_temp;	// VCO = OMD * fout * R
-
-	mult = pllFreq / xtalFreq;		// 取整数a，VCO = fref * （a + b/c）
-	l = pllFreq % xtalFreq;			// 取小数：b/c
-	f = l;							
-	f *= 1048575;					// b放大
-	f /= xtalFreq;					// 获取b
-	num = f;						 
-	denom = 1048575;				
-	setupPLL(SI_SYNTH_PLL_A, mult, num, denom);
-	
-	setupMultisynth(SI_SYNTH_MS_0,divider,R_diV);
-	i2cSendRegister(SI_PLL_RESET,0xA0);	
-	i2cSendRegister(SI_CLK1_CONTROL, 0x4F|SI_CLK_SRC_PLL_A);
+  if (!si5351_write_reg(SI_OUTPUT_ENABLE, SI5351_OEN_ALL_ON))
+  {
+    return false;
+  }
+  g_si5351_oen_mask = SI5351_OEN_ALL_ON;
+  return true;
 }
 
-/* 仅打开指定通道（保持其它通道不变）
-   注意：Reg3 的 bit0/1/2 分别对应 CLK0/1/2，位=0 打开，位=1 关闭 */
-void SI5351_EnableChannel(uint8_t ch)
+bool SI5351_DisableAll(void)
 {
-    if (ch > 2) return;
-    /* 读当前输出掩码 */
-    uint8_t mask = Single_ReadI2C((SI5351_ADDR7<<1), SI_OUTPUT_ENABLE);
-    /* 清除对应位 = 使能该通道 */
-    mask &= (uint8_t)~(1u << ch);
-    i2cSendRegister(SI_OUTPUT_ENABLE, mask);
+  if (!si5351_write_reg(SI_OUTPUT_ENABLE, SI5351_OEN_ALL_OFF))
+  {
+    return false;
+  }
+  g_si5351_oen_mask = SI5351_OEN_ALL_OFF;
+  return true;
 }
 
-/* 仅关闭指定通道（保持其它通道不变） */
-void SI5351_DisableChannel(uint8_t ch)
+bool SI5351_ForceDisableAll(void)
 {
-    if (ch > 2) return;
-    uint8_t mask = Single_ReadI2C((SI5351_ADDR7<<1), SI_OUTPUT_ENABLE);
-    /* 置位对应位 = 关闭该通道 */
-    mask |= (uint8_t)(1u << ch);
-    i2cSendRegister(SI_OUTPUT_ENABLE, mask);
+  static const uint8_t pdn_all[3] = { SI_CLK_PDN, SI_CLK_PDN, SI_CLK_PDN };
+  bool ok_oen = si5351_write_reg(SI_OUTPUT_ENABLE, SI5351_OEN_ALL_OFF);
+  bool ok_pdn = si5351_write_burst(SI_CLK0_CONTROL, pdn_all, sizeof(pdn_all));
+
+  if (ok_oen)
+  {
+    g_si5351_oen_mask = SI5351_OEN_ALL_OFF;
+  }
+  if (ok_pdn)
+  {
+    g_si5351_hw_ctrl[0] = SI_CLK_PDN;
+    g_si5351_hw_ctrl[1] = SI_CLK_PDN;
+    g_si5351_hw_ctrl[2] = SI_CLK_PDN;
+  }
+
+  return ok_oen && ok_pdn;
 }
 
-/* 三路全开：bit2..bit0 全清零，其它高位保持 1 */
-void SI5351_EnableAll(void)
+uint32_t SI5351_GetI2cErrorCount(void)
 {
-    /* 0xF8 = 1111 1000b → CLK2/1/0 全开 */
-    i2cSendRegister(SI_OUTPUT_ENABLE, 0xF8);
+  return g_si5351_i2c_error_count;
 }
 
-/* 三路全关：bit2..bit0 全置 1 */
-void SI5351_DisableAll(void)
-{
-    i2cSendRegister(SI_OUTPUT_ENABLE, 0xFF);
-}
+#endif /* !MIST_HOST_TEST */

@@ -22,6 +22,7 @@
 #include "stm32g0xx_it.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "usart.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -74,6 +75,7 @@ void HardFault_Capture(uint32_t *stacked_regs)
   g_hardfault_xpsr = stacked_regs[7];
 
   __disable_irq();
+  /* IWDG is NOT fed here (frozen under SWD halt; auto-resets to safe standby in production). */
   while (1)
   {
     GPIOA->ODR ^= GPIO_PIN_0;
@@ -89,7 +91,6 @@ void HardFault_Capture(uint32_t *stacked_regs)
 /* External variables --------------------------------------------------------*/
 extern DMA_HandleTypeDef hdma_adc1;
 /* USER CODE BEGIN EV */
-extern UART_HandleTypeDef huart1;
 
 /* USER CODE END EV */
 
@@ -105,7 +106,7 @@ void NMI_Handler(void)
 
   /* USER CODE END NonMaskableInt_IRQn 0 */
   /* USER CODE BEGIN NonMaskableInt_IRQn 1 */
-   while (1)
+  while (1)
   {
   }
   /* USER CODE END NonMaskableInt_IRQn 1 */
@@ -196,9 +197,8 @@ void DMA1_Channel1_IRQHandler(void)
 void USART1_IRQHandler(void)
 {
   /* USER CODE BEGIN USART1_IRQn 0 */
-
+  UART_AppIrqHandler();
   /* USER CODE END USART1_IRQn 0 */
-  HAL_UART_IRQHandler(&huart1);
   /* USER CODE BEGIN USART1_IRQn 1 */
 
   /* USER CODE END USART1_IRQn 1 */

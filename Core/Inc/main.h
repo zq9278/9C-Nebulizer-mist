@@ -53,7 +53,8 @@ extern "C" {
 void Error_Handler(void);
 
 /* USER CODE BEGIN EFP */
-
+void Mist_WatchdogInit(uint32_t timeout_ms);
+void Mist_WatchdogFeed(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
